@@ -1,4 +1,4 @@
-name: Build Oneko-Rust (Niri Support)
+name: Build Oneko-Rust (Niri /dev/input Cursor)
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Patch src/cursor.rs for Niri fallback
+      - name: Patch src/cursor.rs for /dev/input tracking
         run: |
           python3 - << 'EOF'
           import re
@@ -29,16 +29,14 @@ jobs:
           with open("src/cursor.rs", "r") as f:
               code = f.read()
 
-          niri_backend = '''
-          pub struct NiriWanderSource {
-              start: std::time::Instant,
-              width: f32,
-              height: f32,
+          evdev_backend = '''
+          pub struct EvdevCursorSource {
+              pos: std::sync::Arc<std::sync::Mutex<(f32, f32)>>,
           }
 
-          impl NiriWanderSource {
+          impl EvdevCursorSource {
               pub fn new() -> Self {
-                  let (mut w, mut h) = (960.0_f32, 600.0_f32);
+                  let (mut w, mut h) = (1366.0_f32, 768.0_f32);
                   if let Ok(out) = std::process::Command::new("niri").args(["msg", "outputs"]).output() {
                       let text = String::from_utf8_lossy(&out.stdout);
                       for line in text.lines() {
@@ -54,24 +52,84 @@ jobs:
                           }
                       }
                   }
-                  Self {
-                      start: std::time::Instant::now(),
-                      width: w,
-                      height: h,
+
+                  let pos = std::sync::Arc::new(std::sync::Mutex::new((w * 0.5, h * 0.5)));
+
+                  if let Ok(entries) = std::fs::read_dir("/dev/input") {
+                      for entry in entries.flatten() {
+                          let path = entry.path();
+                          let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                          if !name.starts_with("event") {
+                              continue;
+                          }
+                          let pos_clone = std::sync::Arc::clone(&pos);
+                          std::thread::spawn(move || {
+                              use std::io::Read;
+                              let Ok(mut file) = std::fs::File::open(&path) else { return; };
+                              let mut buf = [0u8; 24];
+                              let mut last_abs_x: Option<i32> = None;
+                              let mut last_abs_y: Option<i32> = None;
+
+                              while file.read_exact(&mut buf).is_ok() {
+                                  let ev_type = u16::from_ne_bytes([buf[16], buf[17]]);
+                                  let ev_code = u16::from_ne_bytes([buf[18], buf[19]]);
+                                  let ev_val = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
+
+                                  // EV_REL (0x02): Mouse fisik (REL_X = 0x00, REL_Y = 0x01)
+                                  if ev_type == 0x02 {
+                                      if let Ok(mut p) = pos_clone.lock() {
+                                          if ev_code == 0x00 {
+                                              p.0 = (p.0 + ev_val as f32).clamp(0.0, w);
+                                          } else if ev_code == 0x01 {
+                                              p.1 = (p.1 + ev_val as f32).clamp(0.0, h);
+                                          }
+                                      }
+                                  }
+                                  // EV_ABS (0x03): Touchpad laptop (ABS_X = 0x00 / ABS_MT_POSITION_X = 0x35)
+                                  else if ev_type == 0x03 {
+                                      if ev_code == 0x00 || ev_code == 0x35 {
+                                          if let Some(prev) = last_abs_x {
+                                              let delta = (ev_val - prev) as f32 * 0.45;
+                                              if delta.abs() < 150.0 {
+                                                  if let Ok(mut p) = pos_clone.lock() {
+                                                      p.0 = (p.0 + delta).clamp(0.0, w);
+                                                  }
+                                              }
+                                          }
+                                          last_abs_x = Some(ev_val);
+                                      } else if ev_code == 0x01 || ev_code == 0x36 {
+                                          if let Some(prev) = last_abs_y {
+                                              let delta = (ev_val - prev) as f32 * 0.45;
+                                              if delta.abs() < 150.0 {
+                                                  if let Ok(mut p) = pos_clone.lock() {
+                                                      p.1 = (p.1 + delta).clamp(0.0, h);
+                                                  }
+                                              }
+                                          }
+                                          last_abs_y = Some(ev_val);
+                                      }
+                                  }
+                                  // Reset saat jari diangkat dari touchpad (BTN_TOUCH = 0x14a)
+                                  else if ev_type == 0x01 && ev_code == 0x14a && ev_val == 0 {
+                                      last_abs_x = None;
+                                      last_abs_y = None;
+                                  }
+                              }
+                          });
+                      }
                   }
+
+                  Self { pos }
               }
           }
 
-          impl CursorSource for NiriWanderSource {
+          impl CursorSource for EvdevCursorSource {
               fn position(&mut self) -> Option<(f32, f32)> {
-                  let t = self.start.elapsed().as_secs_f32();
-                  let x = (self.width * 0.5) + (self.width * 0.42) * (t * 0.25).sin();
-                  let y = self.height - 40.0;
-                  Some((x, y))
+                  self.pos.lock().ok().map(|p| *p)
               }
 
               fn name(&self) -> &'static str {
-                  "niri-wander"
+                  "evdev-input"
               }
           }
           '''
@@ -80,19 +138,18 @@ jobs:
           m_res = re.search(r'(pub\s+fn\s+\w+\s*\([^)]*\)\s*->\s*Result<Box<dyn\s+CursorSource>[^>]+>\s*\{)', code)
 
           if m_opt:
-              inject = m_opt.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Some(Box::new(NiriWanderSource::new())); }\n'
+              inject = m_opt.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Some(Box::new(EvdevCursorSource::new())); }\n'
               code = code.replace(m_opt.group(1), inject, 1)
-              print("SUKSES: Patched Option<Box<dyn CursorSource>>")
           elif m_res:
-              inject = m_res.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Ok(Box::new(NiriWanderSource::new())); }\n'
+              inject = m_res.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Ok(Box::new(EvdevCursorSource::new())); }\n'
               code = code.replace(m_res.group(1), inject, 1)
-              print("SUKSES: Patched Result<Box<dyn CursorSource>>")
           else:
               raise RuntimeError("Signature fungsi deteksi di src/cursor.rs tidak cocok!")
 
-          code += "\n" + niri_backend
+          code += "\n" + evdev_backend
           with open("src/cursor.rs", "w") as f:
               f.write(code)
+          print("SUKSES: Patched EvdevCursorSource")
           EOF
 
       - name: Build release binary
@@ -107,5 +164,5 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: oneko-rust-niri
+          name: oneko-rust-niri-evdev
           path: dist/oneko-rust
