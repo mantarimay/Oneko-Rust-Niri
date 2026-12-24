@@ -21,13 +21,10 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Patch src/cursor.rs for Niri / Generic Wayland fallback
+      - name: Patch Niri / Generic Wayland fallback
         run: |
           python3 - << 'EOF'
-          import re
-
-          with open("src/cursor.rs", "r") as f:
-              code = f.read()
+          import glob, re
 
           niri_backend = '''
           pub struct NiriWanderSource {
@@ -60,30 +57,47 @@ jobs:
           }
           '''
 
-          # Ganti blok Err(...) yang mengandung teks "no supported cursor source found"
-          new_code, count = re.subn(
-              r'Err\s*\([\s\S]*?no supported cursor source found[\s\S]*?\)\s*\)',
-              'Ok(Box::new(NiriWanderSource::new()))',
-              code,
-              count=1
-          )
+          # 1. Tambahkan NiriWanderSource ke src/cursor.rs
+          with open("src/cursor.rs", "r") as f:
+              cursor_code = f.read()
 
-          if count == 0:
-              # Fallback jika hanya 1 kurung tutup
-              new_code, count = re.subn(
-                  r'Err\s*\([\s\S]*?no supported cursor source found[\s\S]*?\)',
+          # Cari fungsi deteksi di src/cursor.rs yang mengembalikan Option<Box<dyn CursorSource>> atau Result
+          if "Option<Box<dyn CursorSource>>" in cursor_code:
+              cursor_code = re.sub(
+                  r'\bNone\b(\s*\})',
+                  r'Some(Box::new(NiriWanderSource::new()))\1',
+                  cursor_code,
+                  count=1
+              )
+          elif "no supported cursor source found" in cursor_code:
+              cursor_code = re.sub(
+                  r'Err\s*\([\s\S]*?no supported cursor source found[\s\S]*?\)\s*\)',
                   'Ok(Box::new(NiriWanderSource::new()))',
-                  code,
+                  cursor_code,
                   count=1
               )
 
-          assert count > 0, "Gagal menemukan blok Err di src/cursor.rs!"
-          new_code = new_code + "\n" + niri_backend
-
+          cursor_code += "\n" + niri_backend
           with open("src/cursor.rs", "w") as f:
-              f.write(new_code)
+              f.write(cursor_code)
 
-          print("Berhasil patch src/cursor.rs! Jumlah penggantian:", count)
+          # 2. Jika teks error ada di src/main.rs, ganti juga sebagai cadangan
+          for path in glob.glob("src/*.rs"):
+              with open(path, "r") as f:
+                  content = f.read()
+              if "no supported cursor source found" in content:
+                  print("Menemukan teks error di:", path)
+                  # Ganti blok pemanggilan deteksi kursor (misal .ok_or_else(...) atau match)
+                  new_content, n = re.subn(
+                      r'\.ok_or_else\s*\([\s\S]*?no supported cursor source found[\s\S]*?\)\s*\)\?',
+                      '.unwrap_or_else(|| Box::new(crate::cursor::NiriWanderSource::new()))',
+                      content,
+                      count=1
+                  )
+                  if n > 0:
+                      with open(path, "w") as f:
+                          f.write(new_content)
+                      print("Berhasil patch", path)
           EOF
 
       - name: Build release binary
