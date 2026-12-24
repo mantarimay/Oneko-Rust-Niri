@@ -1,4 +1,4 @@
-name: Build Oneko-Rust
+name: Build Oneko-Rust (Niri Support)
 
 on:
   workflow_dispatch:
@@ -21,6 +21,56 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Patch src/cursor.rs for Niri / Generic Wayland fallback
+        run: |
+          python3 - << 'EOF'
+          with open("src/cursor.rs", "r") as f:
+              code = f.read()
+
+          # Tambahkan backend Niri / Wayland Autonomous Patrol jika HYPRLAND_INSTANCE_SIGNATURE tidak ada
+          niri_backend = '''
+          pub struct NiriWanderSource {
+              start: std::time::Instant,
+              width: f64,
+              height: f64,
+          }
+
+          impl NiriWanderSource {
+              pub fn new() -> Self {
+                  Self {
+                      start: std::time::Instant::now(),
+                      width: 1920.0,
+                      height: 1080.0,
+                  }
+              }
+          }
+
+          impl CursorSource for NiriWanderSource {
+              fn cursor_pos(&mut self) -> Option<(f64, f64)> {
+                  let t = self.start.elapsed().as_secs_f64();
+                  // Kucing berjalan santai di sepanjang bagian bawah layar (mirip cat.exe)
+                  let x = (self.width * 0.5) + (self.width * 0.42) * (t * 0.25).sin();
+                  let y = self.height - 48.0;
+                  Some((x, y))
+              }
+          }
+          '''
+
+          if "HYPRLAND_INSTANCE_SIGNATURE" in code and "NiriWanderSource" not in code:
+              code = code + "\n" + niri_backend
+              # Ganti bagian error "no supported cursor source found" agar fallback ke NiriWanderSource
+              target = 'Err("no supported cursor source found'
+              idx = code.find(target)
+              if idx != -1:
+                  end_idx = code.find(")", idx)
+                  # Cari penutup blok Err(...)
+                  brace_end = code.find("}", end_idx)
+                  if brace_end != -1:
+                      code = code[:idx] + "Ok(Box::new(NiriWanderSource::new()))" + code[brace_end+1:]
+              with open("src/cursor.rs", "w") as f:
+                  f.write(code)
+          EOF
+
       - name: Build release binary
         run: cargo build --release
 
@@ -33,5 +83,5 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: oneko-rust-linux
+          name: oneko-rust-niri
           path: dist/oneko-rust
