@@ -21,15 +21,17 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Patch src/cursor.rs for Niri / Generic Wayland fallback
+      - name: Patch src/cursor.rs for Niri fallback
         run: |
           python3 - << 'EOF'
+          import re
+
           with open("src/cursor.rs", "r") as f:
               code = f.read()
 
-          print("=== ISI ASLI src/cursor.rs ===")
+          print("=== ISI src/cursor.rs ===")
           print(code)
-          print("==============================")
+          print("=========================")
 
           niri_backend = '''
           pub struct NiriWanderSource {
@@ -62,21 +64,25 @@ jobs:
           }
           '''
 
-          # Ganti baris `None` terakhir di dalam fungsi deteksi cursor (sebelum trait CursorSource)
-          idx = code.find("pub trait CursorSource")
-          if idx != -1:
-              head = code[:idx]
-              tail = code[idx:]
-              # Ganti kemunculan terakhir "None" di bagian deteksi menjadi Some(Box::new(NiriWanderSource::new()))
-              pos = head.rfind("None")
-              if pos != -1:
-                  head = head[:pos] + "Some(Box::new(NiriWanderSource::new()))" + head[pos+4:]
-                  code = head + tail + "\n" + niri_backend
-                  with open("src/cursor.rs", "w") as f:
-                      f.write(code)
-                  print("SUKSES: Berhasil menambahkan NiriWanderSource ke src/cursor.rs")
-              else:
-                  print("PERINGATAN: Tidak menemukan 'None' sebelum trait CursorSource")
+          # Cari fungsi publik apa pun yang mengembalikan Box<dyn CursorSource>
+          # baik berupa Option<Box<dyn CursorSource>> maupun Result<Box<dyn CursorSource>, ...>
+          m_opt = re.search(r'(pub\s+fn\s+\w+\s*\([^)]*\)\s*->\s*Option<Box<dyn\s+CursorSource>>\s*\{)', code)
+          m_res = re.search(r'(pub\s+fn\s+\w+\s*\([^)]*\)\s*->\s*Result<Box<dyn\s+CursorSource>[^>]+>\s*\{)', code)
+
+          if m_opt:
+              inject = m_opt.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Some(Box::new(NiriWanderSource::new())); }\n'
+              code = code.replace(m_opt.group(1), inject, 1)
+              print("SUKSES: Patched Option<Box<dyn CursorSource>>")
+          elif m_res:
+              inject = m_res.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Ok(Box::new(NiriWanderSource::new())); }\n'
+              code = code.replace(m_res.group(1), inject, 1)
+              print("SUKSES: Patched Result<Box<dyn CursorSource>>")
+          else:
+              raise RuntimeError("Signature fungsi deteksi di src/cursor.rs tidak cocok!")
+
+          code += "\n" + niri_backend
+          with open("src/cursor.rs", "w") as f:
+              f.write(code)
           EOF
 
       - name: Build release binary
