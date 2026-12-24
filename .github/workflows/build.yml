@@ -27,12 +27,11 @@ jobs:
           with open("src/cursor.rs", "r") as f:
               code = f.read()
 
-          # Tambahkan backend Niri / Wayland Autonomous Patrol jika HYPRLAND_INSTANCE_SIGNATURE tidak ada
           niri_backend = '''
           pub struct NiriWanderSource {
               start: std::time::Instant,
-              width: f64,
-              height: f64,
+              width: f32,
+              height: f32,
           }
 
           impl NiriWanderSource {
@@ -46,24 +45,26 @@ jobs:
           }
 
           impl CursorSource for NiriWanderSource {
-              fn cursor_pos(&mut self) -> Option<(f64, f64)> {
-                  let t = self.start.elapsed().as_secs_f64();
-                  // Kucing berjalan santai di sepanjang bagian bawah layar (mirip cat.exe)
+              fn position(&mut self) -> Option<(f32, f32)> {
+                  let t = self.start.elapsed().as_secs_f32();
+                  // Kucing berjalan santai mondar-mandir di bagian bawah layar (mirip cat.exe)
                   let x = (self.width * 0.5) + (self.width * 0.42) * (t * 0.25).sin();
                   let y = self.height - 48.0;
                   Some((x, y))
+              }
+
+              fn name(&self) -> &'static str {
+                  "niri-wander"
               }
           }
           '''
 
           if "HYPRLAND_INSTANCE_SIGNATURE" in code and "NiriWanderSource" not in code:
               code = code + "\n" + niri_backend
-              # Ganti bagian error "no supported cursor source found" agar fallback ke NiriWanderSource
               target = 'Err("no supported cursor source found'
               idx = code.find(target)
               if idx != -1:
                   end_idx = code.find(")", idx)
-                  # Cari penutup blok Err(...)
                   brace_end = code.find("}", end_idx)
                   if brace_end != -1:
                       code = code[:idx] + "Ok(Box::new(NiriWanderSource::new()))" + code[brace_end+1:]
