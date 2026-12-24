@@ -24,6 +24,8 @@ jobs:
       - name: Patch src/cursor.rs for Niri / Generic Wayland fallback
         run: |
           python3 - << 'EOF'
+          import re
+
           with open("src/cursor.rs", "r") as f:
               code = f.read()
 
@@ -47,7 +49,6 @@ jobs:
           impl CursorSource for NiriWanderSource {
               fn position(&mut self) -> Option<(f32, f32)> {
                   let t = self.start.elapsed().as_secs_f32();
-                  // Kucing berjalan santai mondar-mandir di bagian bawah layar (mirip cat.exe)
                   let x = (self.width * 0.5) + (self.width * 0.42) * (t * 0.25).sin();
                   let y = self.height - 48.0;
                   Some((x, y))
@@ -59,17 +60,30 @@ jobs:
           }
           '''
 
-          if "HYPRLAND_INSTANCE_SIGNATURE" in code and "NiriWanderSource" not in code:
-              code = code + "\n" + niri_backend
-              target = 'Err("no supported cursor source found'
-              idx = code.find(target)
-              if idx != -1:
-                  end_idx = code.find(")", idx)
-                  brace_end = code.find("}", end_idx)
-                  if brace_end != -1:
-                      code = code[:idx] + "Ok(Box::new(NiriWanderSource::new()))" + code[brace_end+1:]
-              with open("src/cursor.rs", "w") as f:
-                  f.write(code)
+          # Ganti blok Err(...) yang mengandung teks "no supported cursor source found"
+          new_code, count = re.subn(
+              r'Err\s*\([\s\S]*?no supported cursor source found[\s\S]*?\)\s*\)',
+              'Ok(Box::new(NiriWanderSource::new()))',
+              code,
+              count=1
+          )
+
+          if count == 0:
+              # Fallback jika hanya 1 kurung tutup
+              new_code, count = re.subn(
+                  r'Err\s*\([\s\S]*?no supported cursor source found[\s\S]*?\)',
+                  'Ok(Box::new(NiriWanderSource::new()))',
+                  code,
+                  count=1
+              )
+
+          assert count > 0, "Gagal menemukan blok Err di src/cursor.rs!"
+          new_code = new_code + "\n" + niri_backend
+
+          with open("src/cursor.rs", "w") as f:
+              f.write(new_code)
+
+          print("Berhasil patch src/cursor.rs! Jumlah penggantian:", count)
           EOF
 
       - name: Build release binary
