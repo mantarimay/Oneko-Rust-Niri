@@ -29,10 +29,6 @@ jobs:
           with open("src/cursor.rs", "r") as f:
               code = f.read()
 
-          print("=== ISI src/cursor.rs ===")
-          print(code)
-          print("=========================")
-
           niri_backend = '''
           pub struct NiriWanderSource {
               start: std::time::Instant,
@@ -42,10 +38,26 @@ jobs:
 
           impl NiriWanderSource {
               pub fn new() -> Self {
+                  let (mut w, mut h) = (960.0_f32, 600.0_f32);
+                  if let Ok(out) = std::process::Command::new("niri").args(["msg", "outputs"]).output() {
+                      let text = String::from_utf8_lossy(&out.stdout);
+                      for line in text.lines() {
+                          if let Some(rest) = line.trim().strip_prefix("Logical size:") {
+                              let parts: Vec<&str> = rest.trim().split('x').collect();
+                              if parts.len() == 2 {
+                                  if let (Ok(lw), Ok(lh)) = (parts[0].trim().parse::<f32>(), parts[1].trim().parse::<f32>()) {
+                                      w = lw;
+                                      h = lh;
+                                      break;
+                                  }
+                              }
+                          }
+                      }
+                  }
                   Self {
                       start: std::time::Instant::now(),
-                      width: 1920.0,
-                      height: 1080.0,
+                      width: w,
+                      height: h,
                   }
               }
           }
@@ -54,7 +66,7 @@ jobs:
               fn position(&mut self) -> Option<(f32, f32)> {
                   let t = self.start.elapsed().as_secs_f32();
                   let x = (self.width * 0.5) + (self.width * 0.42) * (t * 0.25).sin();
-                  let y = self.height - 48.0;
+                  let y = self.height - 40.0;
                   Some((x, y))
               }
 
@@ -64,8 +76,6 @@ jobs:
           }
           '''
 
-          # Cari fungsi publik apa pun yang mengembalikan Box<dyn CursorSource>
-          # baik berupa Option<Box<dyn CursorSource>> maupun Result<Box<dyn CursorSource>, ...>
           m_opt = re.search(r'(pub\s+fn\s+\w+\s*\([^)]*\)\s*->\s*Option<Box<dyn\s+CursorSource>>\s*\{)', code)
           m_res = re.search(r'(pub\s+fn\s+\w+\s*\([^)]*\)\s*->\s*Result<Box<dyn\s+CursorSource>[^>]+>\s*\{)', code)
 
