@@ -49,10 +49,7 @@ jobs:
               }
 
               fn close_restricted(&mut self, fd: std::os::unix::io::OwnedFd) {
-                  unsafe {
-                      use std::os::unix::io::IntoRawFd;
-                      let _ = std::fs::File::from_raw_fd(fd.into_raw_fd());
-                  }
+                  drop(fd);
               }
           }
 
