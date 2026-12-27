@@ -1,4 +1,4 @@
-name: Build Oneko-Rust (Niri /dev/input Cursor)
+name: Build Oneko-Rust (Niri libinput Cursor)
 
 on:
   workflow_dispatch:
@@ -16,12 +16,16 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev pkg-config libxkbcommon-dev
+          sudo apt-get install -y libwayland-dev pkg-config libxkbcommon-dev libinput-dev libudev-dev
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Patch src/cursor.rs for /dev/input tracking
+      - name: Add input & libc crates to Cargo.toml
+        run: |
+          cargo add input libc
+
+      - name: Patch src/cursor.rs for libinput tracking
         run: |
           python3 - << 'EOF'
           import re
@@ -29,12 +33,34 @@ jobs:
           with open("src/cursor.rs", "r") as f:
               code = f.read()
 
-          evdev_backend = '''
-          pub struct EvdevCursorSource {
+          libinput_backend = '''
+          struct Interface;
+
+          impl input::LibinputInterface for Interface {
+              fn open_restricted(&mut self, path: &std::path::Path, flags: i32) -> Result<std::os::unix::io::OwnedFd, i32> {
+                  use std::os::unix::fs::OpenOptionsExt;
+                  use std::os::unix::io::FromRawFd;
+                  use std::os::unix::io::IntoRawFd;
+
+                  std::fs::OpenOptions::new()
+                      .custom_flags(flags)
+                      .read(true)
+                      .write((flags & libc::O_WRONLY != 0) || (flags & libc::O_RDWR != 0))
+                      .open(path)
+                      .map(|file| unsafe { std::os::unix::io::OwnedFd::from_raw_fd(file.into_raw_fd()) })
+                      .map_err(|err| err.raw_os_error().unwrap_or(libc::EIO))
+              }
+
+              fn close_restricted(&mut self, fd: std::os::unix::io::OwnedFd) {
+                  drop(fd);
+              }
+          }
+
+          pub struct LibinputCursorSource {
               pos: std::sync::Arc<std::sync::Mutex<(f32, f32)>>,
           }
 
-          impl EvdevCursorSource {
+          impl LibinputCursorSource {
               pub fn new() -> Self {
                   let (mut w, mut h) = (1366.0_f32, 768.0_f32);
                   if let Ok(out) = std::process::Command::new("niri").args(["msg", "outputs"]).output() {
@@ -53,83 +79,83 @@ jobs:
                       }
                   }
 
-                  let pos = std::sync::Arc::new(std::sync::Mutex::new((w * 0.5, h * 0.5)));
+                  // Mulai di pojok kiri atas (0.0, 0.0) agar mudah dikalibrasi 1:1
+                  let pos = std::sync::Arc::new(std::sync::Mutex::new((0.0, 0.0)));
+                  let pos_clone = std::sync::Arc::clone(&pos);
 
-                  if let Ok(entries) = std::fs::read_dir("/dev/input") {
-                      for entry in entries.flatten() {
-                          let path = entry.path();
-                          let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                          if !name.starts_with("event") {
-                              continue;
-                          }
-                          let pos_clone = std::sync::Arc::clone(&pos);
-                          std::thread::spawn(move || {
-                              use std::io::Read;
-                              let Ok(mut file) = std::fs::File::open(&path) else { return; };
-                              let mut buf = [0u8; 24];
-                              let mut last_abs_x: Option<i32> = None;
-                              let mut last_abs_y: Option<i32> = None;
+                  std::thread::spawn(move || {
+                      use input::event::pointer::{PointerEvent, PointerEventTrait};
+                      use input::event::Event;
+                      use std::os::unix::io::AsRawFd;
 
-                              while file.read_exact(&mut buf).is_ok() {
-                                  let ev_type = u16::from_ne_bytes([buf[16], buf[17]]);
-                                  let ev_code = u16::from_ne_bytes([buf[18], buf[19]]);
-                                  let ev_val = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                      let mut li = input::Libinput::new_from_path(Interface);
 
-                                  // EV_REL (0x02): Mouse fisik (REL_X = 0x00, REL_Y = 0x01)
-                                  if ev_type == 0x02 {
-                                      if let Ok(mut p) = pos_clone.lock() {
-                                          if ev_code == 0x00 {
-                                              p.0 = (p.0 + ev_val as f32).clamp(0.0, w);
-                                          } else if ev_code == 0x01 {
-                                              p.1 = (p.1 + ev_val as f32).clamp(0.0, h);
-                                          }
+                      // Daftarkan semua device di /dev/input/event*
+                      if let Ok(entries) = std::fs::read_dir("/dev/input") {
+                          for entry in entries.flatten() {
+                              let path = entry.path();
+                              if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                                  if name.starts_with("event") {
+                                      if let Some(path_str) = path.to_str() {
+                                          let _ = li.path_add_device(path_str);
                                       }
-                                  }
-                                  // EV_ABS (0x03): Touchpad laptop (ABS_X = 0x00 / ABS_MT_POSITION_X = 0x35)
-                                  else if ev_type == 0x03 {
-                                      if ev_code == 0x00 || ev_code == 0x35 {
-                                          if let Some(prev) = last_abs_x {
-                                              let delta = (ev_val - prev) as f32 * 0.45;
-                                              if delta.abs() < 150.0 {
-                                                  if let Ok(mut p) = pos_clone.lock() {
-                                                      p.0 = (p.0 + delta).clamp(0.0, w);
-                                                  }
-                                              }
-                                          }
-                                          last_abs_x = Some(ev_val);
-                                      } else if ev_code == 0x01 || ev_code == 0x36 {
-                                          if let Some(prev) = last_abs_y {
-                                              let delta = (ev_val - prev) as f32 * 0.45;
-                                              if delta.abs() < 150.0 {
-                                                  if let Ok(mut p) = pos_clone.lock() {
-                                                      p.1 = (p.1 + delta).clamp(0.0, h);
-                                                  }
-                                              }
-                                          }
-                                          last_abs_y = Some(ev_val);
-                                      }
-                                  }
-                                  // Reset saat jari diangkat dari touchpad (BTN_TOUCH = 0x14a)
-                                  else if ev_type == 0x01 && ev_code == 0x14a && ev_val == 0 {
-                                      last_abs_x = None;
-                                      last_abs_y = None;
                                   }
                               }
-                          });
+                          }
                       }
-                  }
+
+                      let fd = li.as_raw_fd();
+                      let mut pollfd = libc::pollfd {
+                          fd,
+                          events: libc::POLLIN,
+                          revents: 0,
+                      };
+
+                      loop {
+                          let ret = unsafe { libc::poll(&mut pollfd, 1, -1) };
+                          if ret < 0 {
+                              break;
+                          }
+                          if li.dispatch().is_err() {
+                              continue;
+                          }
+
+                          for event in &mut li {
+                              match event {
+                                  Event::Pointer(PointerEvent::Motion(m)) => {
+                                      // dx() dan dy() sudah diproses kurva akselerasi & DPI libinput
+                                      let dx = m.dx() as f32;
+                                      let dy = m.dy() as f32;
+                                      if let Ok(mut p) = pos_clone.lock() {
+                                          p.0 = (p.0 + dx).clamp(0.0, w);
+                                          p.1 = (p.1 + dy).clamp(0.0, h);
+                                      }
+                                  }
+                                  Event::Pointer(PointerEvent::MotionAbsolute(m)) => {
+                                      let x = m.absolute_x_transformed(w as u32) as f32;
+                                      let y = m.absolute_y_transformed(h as u32) as f32;
+                                      if let Ok(mut p) = pos_clone.lock() {
+                                          p.0 = x.clamp(0.0, w);
+                                          p.1 = y.clamp(0.0, h);
+                                      }
+                                  }
+                                  _ => {}
+                              }
+                          }
+                      }
+                  });
 
                   Self { pos }
               }
           }
 
-          impl CursorSource for EvdevCursorSource {
+          impl CursorSource for LibinputCursorSource {
               fn position(&mut self) -> Option<(f32, f32)> {
                   self.pos.lock().ok().map(|p| *p)
               }
 
               fn name(&self) -> &'static str {
-                  "evdev-input"
+                  "libinput-cursor"
               }
           }
           '''
@@ -138,18 +164,18 @@ jobs:
           m_res = re.search(r'(pub\s+fn\s+\w+\s*\([^)]*\)\s*->\s*Result<Box<dyn\s+CursorSource>[^>]+>\s*\{)', code)
 
           if m_opt:
-              inject = m_opt.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Some(Box::new(EvdevCursorSource::new())); }\n'
+              inject = m_opt.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Some(Box::new(LibinputCursorSource::new())); }\n'
               code = code.replace(m_opt.group(1), inject, 1)
           elif m_res:
-              inject = m_res.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Ok(Box::new(EvdevCursorSource::new())); }\n'
+              inject = m_res.group(1) + '\n    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() { return Ok(Box::new(LibinputCursorSource::new())); }\n'
               code = code.replace(m_res.group(1), inject, 1)
           else:
               raise RuntimeError("Signature fungsi deteksi di src/cursor.rs tidak cocok!")
 
-          code += "\n" + evdev_backend
+          code += "\n" + libinput_backend
           with open("src/cursor.rs", "w") as f:
               f.write(code)
-          print("SUKSES: Patched EvdevCursorSource")
+          print("SUKSES: Patched LibinputCursorSource")
           EOF
 
       - name: Build release binary
@@ -164,5 +190,5 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: oneko-rust-niri-evdev
+          name: oneko-rust-niri-libinput
           path: dist/oneko-rust
