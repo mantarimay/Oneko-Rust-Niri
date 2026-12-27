@@ -21,7 +21,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Add input & libc crates to Cargo.toml
+      - name: Add input and libc crates to Cargo.toml
         run: |
           cargo add input libc
 
@@ -34,25 +34,25 @@ jobs:
               code = f.read()
 
           libinput_backend = '''
-          struct Interface;
+          struct LibinputInterfaceImpl;
 
-          impl input::LibinputInterface for Interface {
+          impl input::LibinputInterface for LibinputInterfaceImpl {
               fn open_restricted(&mut self, path: &std::path::Path, flags: i32) -> Result<std::os::unix::io::OwnedFd, i32> {
                   use std::os::unix::fs::OpenOptionsExt;
-                  use std::os::unix::io::FromRawFd;
-                  use std::os::unix::io::IntoRawFd;
-
                   std::fs::OpenOptions::new()
                       .custom_flags(flags)
-                      .read(true)
-                      .write((flags & libc::O_WRONLY != 0) || (flags & libc::O_RDWR != 0))
+                      .read((flags & libc::O_ACCMODE == libc::O_RDONLY) || (flags & libc::O_ACCMODE == libc::O_RDWR))
+                      .write((flags & libc::O_ACCMODE == libc::O_WRONLY) || (flags & libc::O_ACCMODE == libc::O_RDWR))
                       .open(path)
-                      .map(|file| unsafe { std::os::unix::io::OwnedFd::from_raw_fd(file.into_raw_fd()) })
-                      .map_err(|err| err.raw_os_error().unwrap_or(libc::EIO))
+                      .map(|file| file.into())
+                      .map_err(|err| err.raw_os_error().unwrap_or(1))
               }
 
               fn close_restricted(&mut self, fd: std::os::unix::io::OwnedFd) {
-                  drop(fd);
+                  unsafe {
+                      use std::os::unix::io::IntoRawFd;
+                      let _ = std::fs::File::from_raw_fd(fd.into_raw_fd());
+                  }
               }
           }
 
@@ -79,65 +79,48 @@ jobs:
                       }
                   }
 
-                  // Mulai di titik tengah layar (w * 0.5, h * 0.5) agar langsung sinkron dengan posisi default Niri
                   let pos = std::sync::Arc::new(std::sync::Mutex::new((w * 0.5, h * 0.5)));
                   let pos_clone = std::sync::Arc::clone(&pos);
 
                   std::thread::spawn(move || {
-                      use input::event::pointer::{PointerEvent, PointerEventTrait};
-                      use input::event::Event;
-                      use std::os::unix::io::AsRawFd;
-
-                      let mut li = input::Libinput::new_from_path(Interface);
-
-                      if let Ok(entries) = std::fs::read_dir("/dev/input") {
-                          for entry in entries.flatten() {
-                              let path = entry.path();
-                              if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                                  if name.starts_with("event") {
-                                      if let Some(path_str) = path.to_str() {
-                                          let _ = li.path_add_device(path_str);
-                                      }
-                                  }
-                              }
-                          }
+                      let mut libinput = input::Libinput::new_with_udev(LibinputInterfaceImpl);
+                      if libinput.udev_assign_seat("seat0").is_err() {
+                          return;
                       }
 
-                      let fd = li.as_raw_fd();
-                      let mut pollfd = libc::pollfd {
-                          fd,
-                          events: libc::POLLIN,
-                          revents: 0,
-                      };
+                      use std::os::unix::io::AsRawFd;
+                      let fd = libinput.as_raw_fd();
 
                       loop {
-                          let ret = unsafe { libc::poll(&mut pollfd, 1, -1) };
-                          if ret < 0 {
+                          let mut pfd = libc::pollfd {
+                              fd,
+                              events: libc::POLLIN,
+                              revents: 0,
+                          };
+
+                          unsafe { libc::poll(&mut pfd, 1, -1) };
+
+                          if libinput.dispatch().is_err() {
                               break;
                           }
-                          if li.dispatch().is_err() {
-                              continue;
-                          }
 
-                          for event in &mut li {
-                              match event {
-                                  Event::Pointer(PointerEvent::Motion(m)) => {
-                                      let dx = m.dx() as f32;
-                                      let dy = m.dy() as f32;
-                                      if let Ok(mut p) = pos_clone.lock() {
-                                          p.0 = (p.0 + dx).clamp(0.0, w);
-                                          p.1 = (p.1 + dy).clamp(0.0, h);
+                          for event in &mut libinput {
+                              if let input::Event::Pointer(pointer_event) = event {
+                                  match pointer_event {
+                                      input::event::PointerEvent::Motion(motion) => {
+                                          if let Ok(mut p) = pos_clone.lock() {
+                                              p.0 = (p.0 + motion.dx() as f32).clamp(0.0, w);
+                                              p.1 = (p.1 + motion.dy() as f32).clamp(0.0, h);
+                                          }
                                       }
-                                  }
-                                  Event::Pointer(PointerEvent::MotionAbsolute(m)) => {
-                                      let x = m.absolute_x_transformed(w as u32) as f32;
-                                      let y = m.absolute_y_transformed(h as u32) as f32;
-                                      if let Ok(mut p) = pos_clone.lock() {
-                                          p.0 = x.clamp(0.0, w);
-                                          p.1 = y.clamp(0.0, h);
+                                      input::event::PointerEvent::MotionAbsolute(abs) => {
+                                          if let Ok(mut p) = pos_clone.lock() {
+                                              p.0 = abs.absolute_x_transformed(w as u32) as f32;
+                                              p.1 = abs.absolute_y_transformed(h as u32) as f32;
+                                          }
                                       }
+                                      _ => {}
                                   }
-                                  _ => {}
                               }
                           }
                       }
@@ -153,7 +136,7 @@ jobs:
               }
 
               fn name(&self) -> &'static str {
-                  "libinput-cursor"
+                  "libinput"
               }
           }
           '''
@@ -173,7 +156,7 @@ jobs:
           code += "\n" + libinput_backend
           with open("src/cursor.rs", "w") as f:
               f.write(code)
-          print("SUKSES: Patched LibinputCursorSource")
+          print("SUKSES: Patched LibinputCursorSource (udev_assign_seat)")
           EOF
 
       - name: Build release binary
