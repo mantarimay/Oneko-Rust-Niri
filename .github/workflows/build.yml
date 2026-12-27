@@ -79,8 +79,8 @@ jobs:
                       }
                   }
 
-                  // Mulai di pojok kiri atas (0.0, 0.0) agar mudah dikalibrasi 1:1
-                  let pos = std::sync::Arc::new(std::sync::Mutex::new((0.0, 0.0)));
+                  // Mulai di titik tengah layar (w * 0.5, h * 0.5) agar langsung sinkron dengan posisi default Niri
+                  let pos = std::sync::Arc::new(std::sync::Mutex::new((w * 0.5, h * 0.5)));
                   let pos_clone = std::sync::Arc::clone(&pos);
 
                   std::thread::spawn(move || {
@@ -90,7 +90,6 @@ jobs:
 
                       let mut li = input::Libinput::new_from_path(Interface);
 
-                      // Daftarkan semua device di /dev/input/event*
                       if let Ok(entries) = std::fs::read_dir("/dev/input") {
                           for entry in entries.flatten() {
                               let path = entry.path();
@@ -123,7 +122,6 @@ jobs:
                           for event in &mut li {
                               match event {
                                   Event::Pointer(PointerEvent::Motion(m)) => {
-                                      // dx() dan dy() sudah diproses kurva akselerasi & DPI libinput
                                       let dx = m.dx() as f32;
                                       let dy = m.dy() as f32;
                                       if let Ok(mut p) = pos_clone.lock() {
